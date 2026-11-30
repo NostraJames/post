@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Post
+GenericName=Email
+GenericName[da]=E-mail
+Comment=Read and send Gmail from the keyboard
+Comment[da]=Læs og send Gmail fra tastaturet
+Exec=post %u
+Icon=post
+Terminal=false
+Categories=Network;Email;
+Keywords=mail;email;gmail;inbox;
+Keywords[da]=mail;e-mail;gmail;indbakke;
+MimeType=x-scheme-handler/mailto;
+StartupWMClass=post

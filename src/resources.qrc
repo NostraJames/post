@@ -1,0 +1,13 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="Sidebar.qml">Sidebar.qml</file>
+        <file alias="MessageListPane.qml">MessageListPane.qml</file>
+        <file alias="ReaderPane.qml">ReaderPane.qml</file>
+        <file alias="ComposePane.qml">ComposePane.qml</file>
+        <file alias="SetupPane.qml">SetupPane.qml</file>
+        <file alias="post.svg">../share/post.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+    </qresource>
+</RCC>
