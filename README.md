@@ -76,6 +76,15 @@ Messages show as plain text, with links you can click and quoted lines faded. HT
 xdg-mime default post.desktop x-scheme-handler/mailto
 ```
 
+## Install
+
+```sh
+sudo pacman -S --needed qt6-base qt6-declarative qt6-svg qt6-wayland libsecret libnotify cmake base-devel
+git clone https://github.com/NostraJames/post.git && cd post
+bin/test                                    # build and run the test suite
+cmake --install build --prefix ~/.local     # into the app launcher, no root needed
+```
+
 ## Building
 
 ```sh
@@ -88,6 +97,10 @@ cmake --install build --prefix ~/.local   # into the app launcher
 
 Post needs Qt 6 (base, declarative, SVG, Wayland), `libsecret` for `secret-tool`, and `libnotify` for `notify-send`. All of them are part of Omarchy.
 
+## Security
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability privately.
+
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
