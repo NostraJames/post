@@ -9,7 +9,11 @@ Item {
     property int textSize: 14
     property color dim
     property color line
+    readonly property bool terminal: backend.look === "terminal"
+    readonly property var searchField: terminal ? terminalSearch : standardSearch
     readonly property bool searching: searchField.activeFocus || searchField.text !== ""
+    // Double-click, Enter or Ctrl+O: the message in a window of its own.
+    signal popOutRequested(var uid)
 
     function move(delta) {
         if (messages.count === 0)
@@ -24,8 +28,13 @@ Item {
         searchField.selectAll()
     }
     function clearSearch() {
-        searchField.text = ""
+        standardSearch.text = ""
+        terminalSearch.text = ""
         backend.search("")
+        focusList()
+    }
+    function runSearch(text) {
+        backend.search(text)
         focusList()
     }
     // Today's mail shows its time, this year's its day, older mail its year.
@@ -45,6 +54,15 @@ Item {
             if (folder.id === backend.currentFolder)
                 return folder.name
         return ""
+    }
+    // Terminal: the folder as a path, ~/mail/inbox.
+    function folderPath() {
+        if (backend.searchQuery !== "")
+            return "~/mail/search?" + backend.searchQuery
+        for (const folder of backend.folders)
+            if (folder.id === backend.currentFolder)
+                return "~/mail/" + (folder.role !== "" ? folder.name.toLocaleLowerCase() : qsTr("labels") + "/" + folder.name)
+        return "~/mail"
     }
 
     // The list follows the open message, wherever it was opened from.
@@ -68,16 +86,17 @@ Item {
 
         RowLayout {
             Layout.fillWidth: true
-            Layout.leftMargin: 18
-            Layout.rightMargin: 18
-            Layout.topMargin: 14
+            Layout.leftMargin: root.terminal ? 14 : 18
+            Layout.rightMargin: root.terminal ? 14 : 18
+            Layout.topMargin: root.terminal ? 12 : 14
             spacing: 10
 
             Label {
                 objectName: "folderTitle"
                 Layout.fillWidth: true
-                text: backend.searchQuery !== "" ? qsTr("Search") : root.folderName()
-                font.pixelSize: root.textSize + 4
+                text: root.terminal ? root.folderPath() : backend.searchQuery !== "" ? qsTr("Search") : root.folderName()
+                color: root.terminal ? (theme.colors.blue || theme.foreground) : theme.foreground
+                font.pixelSize: root.terminal ? root.textSize : root.textSize + 4
                 font.bold: true
                 elide: Text.ElideRight
             }
@@ -85,20 +104,21 @@ Item {
                 Layout.preferredWidth: root.textSize * 1.6
                 Layout.preferredHeight: root.textSize * 1.6
                 padding: 0
-                running: backend.loading
+                running: backend.loading && !root.terminal
                 visible: running
             }
             Label {
-                visible: !backend.loading
-                text: qsTr("%Ln messages", "", backend.messages.count)
+                visible: !backend.loading || root.terminal
+                text: root.terminal && backend.loading ? qsTr("loading…") : qsTr("%Ln messages", "", backend.messages.count)
                 color: root.dim
                 font.pixelSize: theme.textSize
             }
         }
 
         TextField {
-            id: searchField
+            id: standardSearch
             objectName: "searchField"
+            visible: !root.terminal
             Layout.fillWidth: true
             Layout.leftMargin: 14
             Layout.rightMargin: 14
@@ -110,10 +130,7 @@ Item {
             // Room for the magnifier, on whichever side mirroring puts it.
             leftPadding: Qt.application.layoutDirection === Qt.RightToLeft ? 16 : root.textSize * 2.4
             rightPadding: Qt.application.layoutDirection === Qt.RightToLeft ? root.textSize * 2.4 : 16
-            onAccepted: {
-                backend.search(text)
-                root.focusList()
-            }
+            onAccepted: root.runSearch(text)
             Keys.onEscapePressed: root.clearSearch()
 
             Label {
@@ -126,9 +143,38 @@ Item {
             }
         }
 
+        // Terminal: search is a prompt, as in less or vim.
+        RowLayout {
+            visible: root.terminal
+            Layout.fillWidth: true
+            Layout.leftMargin: 14
+            Layout.rightMargin: 14
+            Layout.topMargin: 4
+            spacing: 6
+            Label {
+                text: "/"
+                color: theme.accent
+                font.pixelSize: root.textSize
+                font.bold: true
+            }
+            TextField {
+                id: terminalSearch
+                objectName: "terminalSearch"
+                Layout.fillWidth: true
+                placeholderText: qsTr("search mail")
+                font.pixelSize: root.textSize
+                background: Item {}
+                leftPadding: 0
+                topPadding: 4
+                bottomPadding: 4
+                onAccepted: root.runSearch(text)
+                Keys.onEscapePressed: root.clearSearch()
+            }
+        }
+
         Rectangle {
             Layout.fillWidth: true
-            Layout.topMargin: 10
+            Layout.topMargin: root.terminal ? 4 : 10
             Layout.preferredHeight: 1
             color: root.line
         }
@@ -163,10 +209,13 @@ Item {
                 required property bool starred
                 required property bool attachment
                 readonly property bool current: ListView.isCurrentItem
+                readonly property color readColor: Qt.tint(theme.foreground, Qt.rgba(theme.background.r, theme.background.g, theme.background.b, 0.2))
 
                 width: ListView.view.width
-                height: content.implicitHeight + 24
-                color: current ? theme.colors.selection
+                height: root.terminal ? terminalLine.implicitHeight + 8 : content.implicitHeight + 24
+                // Terminal: the cursor row is drawn inverted, as a TUI does.
+                color: root.terminal ? (current ? theme.accent : hover.hovered ? theme.colors.selection : "transparent")
+                     : current ? theme.colors.selection
                      : hover.hovered ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g, theme.colors.selection.b, 0.45)
                      : "transparent"
 
@@ -175,11 +224,57 @@ Item {
                     width: 3
                     height: parent.height
                     color: theme.accent
-                    visible: row.current
+                    visible: row.current && !root.terminal
+                }
+
+                // Terminal: one line per message, as mutt lists them.
+                //   N*+ 30 Nov  Mira Castell      Cabin for the long weekend?
+                RowLayout {
+                    id: terminalLine
+                    visible: root.terminal
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    spacing: root.textSize * 0.8
+                    readonly property color ink: row.current ? theme.accentForeground : row.unread ? theme.foreground : row.readColor
+
+                    Label {
+                        // N new, * starred, + attachment, in fixed columns.
+                        text: (row.unread ? "N" : " ") + (row.starred ? "*" : " ") + (row.attachment ? "+" : " ")
+                        color: row.current ? theme.accentForeground : theme.accent
+                        font.pixelSize: root.textSize
+                        font.bold: true
+                    }
+                    Label {
+                        Layout.preferredWidth: root.textSize * 5.6
+                        text: root.shortDate(row.date, translator.language)
+                        color: row.current ? theme.accentForeground : root.dim
+                        font.pixelSize: root.textSize
+                        elide: Text.ElideRight
+                    }
+                    Label {
+                        Layout.preferredWidth: root.textSize * 9.5
+                        text: row.name || row.email || qsTr("(nobody)")
+                        color: terminalLine.ink
+                        font.pixelSize: root.textSize
+                        font.bold: row.unread
+                        elide: Text.ElideRight
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: row.subject || qsTr("(no subject)")
+                        color: terminalLine.ink
+                        font.pixelSize: root.textSize
+                        font.bold: row.unread
+                        elide: Text.ElideRight
+                    }
                 }
 
                 ColumnLayout {
                     id: content
+                    visible: !root.terminal
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
@@ -204,7 +299,7 @@ Item {
                             elide: Text.ElideRight
                             font.pixelSize: root.textSize
                             font.bold: row.unread
-                            color: row.unread || row.current ? theme.foreground : Qt.tint(theme.foreground, Qt.rgba(theme.background.r, theme.background.g, theme.background.b, 0.2))
+                            color: row.unread || row.current ? theme.foreground : row.readColor
                         }
                         Label {
                             visible: row.attachment
@@ -235,6 +330,7 @@ Item {
                 }
 
                 Rectangle {
+                    visible: !root.terminal
                     anchors.bottom: parent.bottom
                     anchors.left: parent.left
                     anchors.right: parent.right
@@ -250,6 +346,7 @@ Item {
                         root.focusList()
                         backend.openMessage(row.uid)
                     }
+                    onDoubleTapped: root.popOutRequested(row.uid)
                 }
             }
 

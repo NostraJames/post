@@ -5,6 +5,7 @@
 #include <QEventLoopLocker>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QLocale>
 #include <QMimeDatabase>
@@ -77,7 +78,13 @@ Backend::Backend(Keyring *keyring, FilePicker *picker, Theme *theme, const QStri
       m_configPath((configDirectory.isEmpty()
                         ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/post"
                         : configDirectory)
-                   + "/account.ini") {
+                   + "/account.ini"),
+      m_settingsPath(QFileInfo(m_configPath).absolutePath() + "/settings.ini") {
+    {
+        QSettings settings(m_settingsPath, QSettings::IniFormat);
+        m_look = settings.value("look").toString() == "terminal" ? QStringLiteral("terminal") : QStringLiteral("standard");
+        m_composeInWindow = settings.value("composeInWindow", true).toBool();
+    }
     connect(&m_imap, &Imap::Client::connected, this, &Backend::authenticate);
     connect(&m_imap, &Imap::Client::connectionLost, this, [this](const QString &error) {
         if (m_signingIn) {
@@ -122,14 +129,18 @@ Backend::Backend(Keyring *keyring, FilePicker *picker, Theme *theme, const QStri
     }
 
     if (m_theme)
-        connect(m_theme, &Theme::changed, this, &Backend::renderReader);
+        connect(m_theme, &Theme::changed, this, &Backend::restyle);
 
     if (m_picker) {
         connect(m_picker, &FilePicker::openSelected, this, [this](const QList<QUrl> &urls) {
+            Draft *draft = m_pickingFor;
+            if (!draft)
+                return;
             qint64 total = 0;
-            for (const auto &a : std::as_const(m_draftAttachments))
+            for (const auto &a : draft->files())
                 total += a.data.size();
             QMimeDatabase types;
+            QList<Mime::Attachment> added;
             for (const QUrl &url : urls) {
                 QFile file(url.toLocalFile());
                 if (!file.open(QIODevice::ReadOnly)) {
@@ -141,19 +152,19 @@ Backend::Backend(Keyring *keyring, FilePicker *picker, Theme *theme, const QStri
                     continue;
                 }
                 total += file.size();
-                m_draftAttachments << Mime::Attachment{QFileInfo(file).fileName(),
-                                                       types.mimeTypeForFile(file.fileName()).name().toLatin1(),
-                                                       file.readAll()};
+                added << Mime::Attachment{QFileInfo(file).fileName(),
+                                          types.mimeTypeForFile(file.fileName()).name().toLatin1(), file.readAll()};
             }
-            emit draftAttachmentsChanged();
+            draft->addFiles(added);
         });
         connect(m_picker, &FilePicker::saveSelected, this, [this](const QUrl &url) {
             const int index = std::exchange(m_pendingSave, -1);
-            if (index < 0 || index >= m_open.attachments.size())
+            const Mime::Message *message = cached(m_pendingSaveFolder, m_pendingSaveUid);
+            if (!message || index < 0 || index >= message->attachments.size())
                 return;
             QSaveFile file(url.toLocalFile());
             file.setDirectWriteFallback(false);
-            if (!file.open(QIODevice::WriteOnly) || file.write(m_open.attachments[index].data) < 0 || !file.commit()) {
+            if (!file.open(QIODevice::WriteOnly) || file.write(message->attachments[index].data) < 0 || !file.commit()) {
                 emit notice(tr("Couldn't save %1: %2").arg(QFileInfo(url.toLocalFile()).fileName(), file.errorString()));
                 return;
             }
@@ -169,6 +180,8 @@ Backend::Backend(Keyring *keyring, FilePicker *picker, Theme *theme, const QStri
 
 Backend::~Backend() {
     m_imap.disconnect(this);
+    // Views release their message into the backend, so they go while it's whole.
+    qDeleteAll(findChildren<MessageView *>(Qt::FindDirectChildrenOnly));
 }
 
 void Backend::start() {
@@ -275,6 +288,8 @@ void Backend::signOut() {
     m_folders.clear();
     m_messages.clear();
     m_cache.clear();
+    m_rendered.clear();
+    m_flags.clear();
     m_folder = QStringLiteral("INBOX");
     m_query.clear();
     closeMessage();
@@ -400,20 +415,12 @@ QString Backend::folderForRole(const QString &role) const {
     return {};
 }
 
-QString Backend::currentRole() const {
-    for (const Folder &folder : m_folders)
-        if (folder.id == m_folder)
-            return folder.role;
-    return {};
-}
-
 void Backend::openFolder(const QString &folder) {
     if (folder == m_folder && m_query.isEmpty())
         return;
     m_folder = folder;
     m_query.clear();
     m_messages.clear();
-    m_cache.clear();
     closeMessage();
     m_undo = {};
     emit canUndoChanged();
@@ -550,11 +557,17 @@ void Backend::applySummaries(QList<MessageModel::Summary> list, bool append) {
     setLoading(false);
     if (currentRole() == "inbox" && m_query.isEmpty())
         notifyNewMail(list);
-    // The message being read may have been read, starred or moved elsewhere.
-    if (m_openUid && !append) {
-        if (const auto *summary = m_messages.find(m_openUid); summary)
-            emit readerChanged();
+    // Flags changed elsewhere reach the windows showing those messages.
+    for (const auto &summary : std::as_const(list)) {
+        const QString k = key(m_folder, summary.uid);
+        const auto known = m_flags.constFind(k);
+        if (known != m_flags.constEnd() && (known->unread != summary.unread || known->starred != summary.starred)) {
+            m_flags.insert(k, {summary.unread, summary.starred});
+            emit messageUpdated(m_folder, summary.uid);
+        }
     }
+    if (m_openUid && !append && m_messages.find(m_openUid))
+        emit readerChanged();
     updateUnread();
 }
 
@@ -613,69 +626,167 @@ void Backend::refresh() {
     selectFolder(true);
 }
 
-void Backend::openMessage(qint64 uid) {
-    if (uid == m_openUid && (m_readerLoading || !m_openBody.isEmpty()))
+QString Backend::roleOf(const QString &folder) const {
+    for (const Folder &f : m_folders)
+        if (f.id == folder)
+            return f.role;
+    return {};
+}
+
+void Backend::setLook(const QString &look) {
+    if ((look != "standard" && look != "terminal") || look == m_look)
         return;
-    m_openUid = uid;
-    if (const auto cached = m_cache.constFind(uid); cached != m_cache.constEnd()) {
-        m_open = *cached;
-        m_readerLoading = false;
-        renderReader();
-    } else {
-        m_open = {};
-        m_openBody.clear();
-        m_readerLoading = true;
-        emit readerChanged();
-        const int generation = m_generation;
-        m_imap.run("UID FETCH " + QByteArray::number(uid) + " (UID BODY.PEEK[])",
-                   [this, uid, generation](const Imap::Reply &reply) {
-                       if (generation != m_generation)
-                           return;
-                       for (const QVariantList &tokens : reply.untagged) {
-                           if (tokens.value(2).toByteArray().toUpper() != "FETCH")
-                               continue;
-                           const QVariantList items = tokens.value(3).toList();
-                           if (Imap::fetchItem(items, "UID").toLongLong() != uid)
-                               continue;
-                           // Twenty or so recent messages open again instantly.
-                           if (m_cache.size() > 20)
-                               m_cache.clear();
-                           m_cache.insert(uid, Mime::parse(Imap::fetchItem(items, "BODY[").toByteArray()));
-                       }
-                       if (uid != m_openUid)
-                           return;
-                       m_readerLoading = false;
-                       m_open = m_cache.value(uid);
-                       if (!reply.ok)
-                           emit notice(tr("Couldn't open the message: %1").arg(reply.text));
-                       renderReader();
-                   });
+    m_look = look;
+    QDir().mkpath(QFileInfo(m_settingsPath).absolutePath());
+    QSettings(m_settingsPath, QSettings::IniFormat).setValue("look", look);
+    emit settingsChanged();
+}
+
+void Backend::setComposeInWindow(bool inWindow) {
+    if (inWindow == m_composeInWindow)
+        return;
+    m_composeInWindow = inWindow;
+    QDir().mkpath(QFileInfo(m_settingsPath).absolutePath());
+    QSettings(m_settingsPath, QSettings::IniFormat).setValue("composeInWindow", inWindow);
+    emit settingsChanged();
+}
+
+QString Backend::monoFont() const {
+    // fontconfig's monospace, which `omarchy font set` changes.
+    return QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+}
+
+QString Backend::fontFamily() const {
+    return m_look == "terminal" ? monoFont() : QFontDatabase::systemFont(QFontDatabase::GeneralFont).family();
+}
+
+void Backend::runIn(const QString &folder, const Imap::Command &command, Imap::Client::Callback done) {
+    if (folder.isEmpty() || folder == m_folder) {
+        m_imap.run(command, std::move(done));
+        return;
     }
-    if (const auto *summary = m_messages.find(uid); summary && summary->unread) {
-        m_messages.setFlags(uid, false, summary->starred);
-        store(uid, "+FLAGS.SILENT (\\Seen)");
-        if (m_unreadInbox > 0 && currentRole() == "inbox") {
-            --m_unreadInbox;
-            emit foldersChanged();
-        }
+    // UIDs only mean something in their own folder.
+    m_imap.run(Imap::Command("SELECT").string(folder));
+    m_imap.run(command, std::move(done));
+    if (m_state == "ready")
+        selectFolder(true);
+    else
+        m_imap.run(Imap::Command("SELECT").string(m_folder));
+}
+
+const Mime::Message *Backend::cached(const QString &folder, qint64 uid) const {
+    const auto it = m_cache.constFind(key(folder.isEmpty() ? m_folder : folder, uid ? uid : m_openUid));
+    return it == m_cache.constEnd() ? nullptr : &*it;
+}
+
+void Backend::ensureLoaded(const QString &folder, qint64 uid) {
+    const QString k = key(folder, uid);
+    if (m_cache.contains(k) || m_fetching.contains(k))
+        return;
+    m_fetching.insert(k);
+    runIn(folder, Imap::Command("UID FETCH " + QByteArray::number(uid) + " (UID FLAGS BODY.PEEK[])"),
+          [this, folder, uid, k](const Imap::Reply &reply) {
+              m_fetching.remove(k);
+              for (const QVariantList &tokens : reply.untagged) {
+                  if (tokens.value(2).toByteArray().toUpper() != "FETCH")
+                      continue;
+                  const QVariantList items = tokens.value(3).toList();
+                  if (Imap::fetchItem(items, "UID").toLongLong() != uid)
+                      continue;
+                  // Twenty or so recent messages open again instantly; the
+                  // ones in windows of their own stay.
+                  if (m_cache.size() > 20) {
+                      for (auto it = m_cache.begin(); it != m_cache.end();)
+                          it = m_pinned.contains(it.key()) ? std::next(it) : m_cache.erase(it);
+                      m_rendered.clear();
+                  }
+                  m_cache.insert(k, Mime::parse(Imap::fetchItem(items, "BODY[").toByteArray()));
+                  QStringList flags;
+                  for (const QVariant &flag : Imap::fetchItem(items, "FLAGS").toList())
+                      flags << QString::fromLatin1(flag.toByteArray()).toLower();
+                  if (!m_flags.contains(k))
+                      m_flags.insert(k, {!flags.contains("\\seen"), flags.contains("\\flagged")});
+              }
+              if (!m_cache.contains(k)) {
+                  // Gone meanwhile, or the fetch failed: show an empty message
+                  // rather than a spinner forever.
+                  m_cache.insert(k, {});
+                  if (!reply.ok && !reply.status.isEmpty())
+                      emit notice(tr("Couldn't open the message: %1").arg(reply.text));
+              }
+              emit messageUpdated(folder, uid);
+              if (folder == m_folder && uid == m_openUid)
+                  emit readerChanged();
+          });
+}
+
+void Backend::markRead(const QString &folder, qint64 uid) {
+    const QString k = key(folder, uid);
+    const auto *summary = folder == m_folder ? m_messages.find(uid) : nullptr;
+    const bool unread = summary ? summary->unread : m_flags.value(k).unread;
+    if (!unread)
+        return;
+    Flags flags = m_flags.value(k, {true, summary && summary->starred});
+    flags.unread = false;
+    setFlags(folder, uid, flags);
+    runIn(folder, Imap::Command("UID STORE " + QByteArray::number(uid) + " +FLAGS.SILENT (\\Seen)"));
+    if (roleOf(folder) == "inbox" && m_unreadInbox > 0) {
+        --m_unreadInbox;
+        emit foldersChanged();
     }
 }
 
-void Backend::closeMessage() {
-    if (m_openUid == 0 && m_openBody.isEmpty())
+void Backend::setFlags(const QString &folder, qint64 uid, Flags flags) {
+    m_flags.insert(key(folder, uid), flags);
+    if (folder == m_folder)
+        m_messages.setFlags(uid, flags.unread, flags.starred);
+    emit messageUpdated(folder, uid);
+    if (folder == m_folder && uid == m_openUid)
+        emit readerChanged();
+}
+
+void Backend::openMessage(qint64 uid) {
+    if (uid == m_openUid)
         return;
-    m_openUid = 0;
-    m_open = {};
-    m_openBody.clear();
-    m_readerLoading = false;
+    m_openUid = uid;
+    ensureLoaded(m_folder, uid);
+    markRead(m_folder, uid);
     emit readerChanged();
 }
 
-void Backend::renderReader() {
-    if (!m_openUid) {
-        m_openBody.clear();
+void Backend::closeMessage() {
+    if (m_openUid == 0)
         return;
-    }
+    m_openUid = 0;
+    emit readerChanged();
+}
+
+MessageView *Backend::view(qint64 uid) {
+    if (!uid)
+        return nullptr;
+    auto *view = new MessageView(this, m_folder, uid);
+    ++m_pinned[key(m_folder, uid)];
+    if (const auto *summary = m_messages.find(uid); summary && !m_flags.contains(key(m_folder, uid)))
+        m_flags.insert(key(m_folder, uid), {summary->unread, summary->starred});
+    ensureLoaded(m_folder, uid);
+    markRead(m_folder, uid);
+    return view;
+}
+
+void Backend::release(const QString &folder, qint64 uid) {
+    const QString k = key(folder, uid);
+    if (--m_pinned[k] <= 0)
+        m_pinned.remove(k);
+}
+
+void Backend::restyle() {
+    m_rendered.clear();
+    emit messageUpdated({}, 0);
+    if (m_openUid)
+        emit readerChanged();
+}
+
+QString Backend::renderBody(const QString &text) const {
     const QColor foreground = m_theme ? m_theme->foreground() : QColor("#e6e6e9");
     const QColor background = m_theme ? m_theme->background() : QColor("#0e0e10");
     const QColor accent = m_theme ? m_theme->accent() : QColor("#FFD60A");
@@ -687,7 +798,7 @@ void Backend::renderReader() {
     // that read the sources for translatable text.
     static const QRegularExpression link("(https?://|mailto:|www\\.)[^\\s<>\"]+");
     QStringList lines;
-    for (const QString &line : m_open.text.split('\n')) {
+    for (const QString &line : text.split('\n')) {
         QString html;
         qsizetype last = 0;
         for (auto it = link.globalMatch(line); it.hasNext();) {
@@ -706,131 +817,153 @@ void Backend::renderReader() {
             html = QStringLiteral("<span style=\"color:%1\">%2</span>").arg(quote, html);
         lines << html;
     }
-    m_openBody = "<div style=\"white-space:pre-wrap\">" + lines.join("<br>") + "</div>";
-    emit readerChanged();
+    return "<div style=\"white-space:pre-wrap\">" + lines.join("<br>") + "</div>";
 }
 
-QVariantMap Backend::reader() const {
+QVariantMap Backend::messageData(const QString &folder, qint64 uid) const {
     QVariantMap map;
-    map["open"] = m_openUid != 0;
-    map["loading"] = m_readerLoading;
-    if (!m_openUid)
+    const QString k = key(folder, uid);
+    const auto *summary = folder == m_folder ? m_messages.find(uid) : nullptr;
+    const auto message = m_cache.constFind(k);
+    const bool loaded = message != m_cache.constEnd();
+    const Flags flags = summary ? Flags{summary->unread, summary->starred} : m_flags.value(k);
+    map["open"] = uid != 0;
+    map["loading"] = !loaded;
+    map["starred"] = flags.starred;
+    map["unread"] = flags.unread;
+    map["role"] = roleOf(folder);
+    if (!loaded) {
+        map["subject"] = summary ? summary->subject : QString();
+        map["fromName"] = summary ? summary->name : QString();
+        map["fromEmail"] = summary ? summary->email : QString();
+        map["date"] = summary ? summary->date : QDateTime();
         return map;
-    const auto *summary = m_messages.find(m_openUid);
-    map["starred"] = summary && summary->starred;
-    map["unread"] = summary && summary->unread;
-    map["subject"] = m_open.subject.isEmpty() && summary ? summary->subject : m_open.subject;
-    const Mime::Address from = m_open.from.value(0);
+    }
+    const Mime::Address from = message->from.value(0);
+    map["subject"] = message->subject.isEmpty() && summary ? summary->subject : message->subject;
     map["fromName"] = from.name.isEmpty() && summary ? summary->name : from.label();
     map["fromEmail"] = from.email;
-    map["to"] = addressList(m_open.to);
-    map["cc"] = addressList(m_open.cc);
-    map["date"] = m_open.date.isValid() ? m_open.date : (summary ? summary->date : QDateTime());
-    map["body"] = m_openBody;
-    map["hasHtml"] = !m_open.html.isEmpty();
+    map["to"] = addressList(message->to);
+    map["cc"] = addressList(message->cc);
+    map["date"] = message->date.isValid() ? message->date : (summary ? summary->date : QDateTime());
+    map["text"] = message->text;
+    auto rendered = m_rendered.constFind(k);
+    if (rendered == m_rendered.constEnd())
+        rendered = m_rendered.insert(k, renderBody(message->text));
+    map["body"] = *rendered;
+    map["hasHtml"] = !message->html.isEmpty();
     QVariantList attachments;
-    for (const auto &a : m_open.attachments)
+    for (const auto &a : message->attachments)
         attachments << QVariantMap{{"name", a.name}, {"size", a.data.size()}, {"type", QString::fromLatin1(a.type)}};
     map["attachments"] = attachments;
     return map;
 }
 
-void Backend::store(qint64 uid, const QByteArray &change) {
-    m_imap.run("UID STORE " + QByteArray::number(uid) + ' ' + change, [this](const Imap::Reply &reply) {
-        if (!reply.ok && !reply.status.isEmpty())
-            emit notice(tr("Gmail didn't take the change: %1").arg(reply.text));
-    });
+QVariantMap Backend::reader() const {
+    if (!m_openUid)
+        return {{"open", false}, {"loading", false}};
+    return messageData(m_folder, m_openUid);
 }
 
-void Backend::toggleStar(qint64 uid) {
-    const auto *summary = m_messages.find(uid);
-    if (!summary)
-        return;
-    const bool starred = !summary->starred;
-    m_messages.setFlags(uid, summary->unread, starred);
-    store(uid, starred ? "+FLAGS.SILENT (\\Flagged)" : "-FLAGS.SILENT (\\Flagged)");
-    if (uid == m_openUid)
-        emit readerChanged();
+void Backend::toggleStar(qint64 uid, const QString &folderOrEmpty) {
+    const QString folder = folderOrEmpty.isEmpty() ? m_folder : folderOrEmpty;
+    const auto *summary = folder == m_folder ? m_messages.find(uid) : nullptr;
+    Flags flags = summary ? Flags{summary->unread, summary->starred} : m_flags.value(key(folder, uid));
+    flags.starred = !flags.starred;
+    setFlags(folder, uid, flags);
+    runIn(folder, Imap::Command("UID STORE " + QByteArray::number(uid)
+                                + (flags.starred ? " +FLAGS.SILENT (\\Flagged)" : " -FLAGS.SILENT (\\Flagged)")),
+          [this](const Imap::Reply &reply) {
+              if (!reply.ok && !reply.status.isEmpty())
+                  emit notice(tr("Gmail didn't take the change: %1").arg(reply.text));
+          });
 }
 
-void Backend::toggleRead(qint64 uid) {
-    const auto *summary = m_messages.find(uid);
-    if (!summary)
-        return;
-    const bool unread = !summary->unread;
-    m_messages.setFlags(uid, unread, summary->starred);
-    store(uid, unread ? "-FLAGS.SILENT (\\Seen)" : "+FLAGS.SILENT (\\Seen)");
-    if (currentRole() == "inbox") {
-        m_unreadInbox = std::max(0, m_unreadInbox + (unread ? 1 : -1));
+void Backend::toggleRead(qint64 uid, const QString &folderOrEmpty) {
+    const QString folder = folderOrEmpty.isEmpty() ? m_folder : folderOrEmpty;
+    const auto *summary = folder == m_folder ? m_messages.find(uid) : nullptr;
+    Flags flags = summary ? Flags{summary->unread, summary->starred} : m_flags.value(key(folder, uid));
+    flags.unread = !flags.unread;
+    setFlags(folder, uid, flags);
+    runIn(folder, Imap::Command("UID STORE " + QByteArray::number(uid)
+                                + (flags.unread ? " -FLAGS.SILENT (\\Seen)" : " +FLAGS.SILENT (\\Seen)")),
+          [this](const Imap::Reply &reply) {
+              if (!reply.ok && !reply.status.isEmpty())
+                  emit notice(tr("Gmail didn't take the change: %1").arg(reply.text));
+          });
+    if (roleOf(folder) == "inbox") {
+        m_unreadInbox = std::max(0, m_unreadInbox + (flags.unread ? 1 : -1));
         emit foldersChanged();
     }
-    if (uid == m_openUid)
-        emit readerChanged();
 }
 
-void Backend::archive(qint64 uid) {
-    const QString role = currentRole();
+void Backend::archive(qint64 uid, const QString &folder) {
+    const QString role = roleOf(folder.isEmpty() ? m_folder : folder);
     if (role != "inbox" && !role.isEmpty())
         return;
-    moveMessage(uid, "all", tr("Archived"));
+    moveMessage(folder.isEmpty() ? m_folder : folder, uid, "all", tr("Archived"));
 }
 
-void Backend::trash(qint64 uid) {
-    if (currentRole() == "trash")
+void Backend::trash(qint64 uid, const QString &folder) {
+    if (roleOf(folder.isEmpty() ? m_folder : folder) == "trash")
         return;
-    moveMessage(uid, "trash", tr("Moved to Trash"));
+    moveMessage(folder.isEmpty() ? m_folder : folder, uid, "trash", tr("Moved to Trash"));
 }
 
-void Backend::moveMessage(qint64 uid, const QString &role, const QString &done) {
+void Backend::moveMessage(const QString &source, qint64 uid, const QString &role, const QString &done) {
     const QString destination = folderForRole(role);
-    const int row = m_messages.indexOfUid(uid);
-    if (destination.isEmpty() || row < 0)
+    if (destination.isEmpty())
         return;
-    const QString source = m_folder;
-    const bool wasOpen = uid == m_openUid;
-    if (m_messages.find(uid)->unread && currentRole() == "inbox" && m_unreadInbox > 0) {
-        --m_unreadInbox;
-        emit foldersChanged();
+    if (source == m_folder) {
+        const int row = m_messages.indexOfUid(uid);
+        if (row >= 0) {
+            if (m_messages.find(uid)->unread && currentRole() == "inbox" && m_unreadInbox > 0) {
+                --m_unreadInbox;
+                emit foldersChanged();
+            }
+            m_messages.remove(uid);
+            if (m_exists > 0)
+                --m_exists;
+            if (m_oldestSequence > 1)
+                --m_oldestSequence;
+            // The next message down opens in its place, as in a stack of letters.
+            if (uid == m_openUid) {
+                m_openUid = 0;
+                const qint64 next = m_messages.uidAt(std::min(row, m_messages.count() - 1));
+                if (next)
+                    openMessage(next);
+                else
+                    emit readerChanged();
+            }
+        }
     }
-    m_messages.remove(uid);
-    // The next message down opens in its place, as in a stack of letters.
-    if (wasOpen) {
-        const qint64 next = m_messages.uidAt(std::min(row, m_messages.count() - 1));
-        if (next)
-            openMessage(next);
-        else
-            closeMessage();
-    }
-    if (m_exists > 0)
-        --m_exists;
-    if (m_oldestSequence > 1)
-        --m_oldestSequence;
-    m_imap.run(Imap::Command("UID MOVE " + QByteArray::number(uid)).string(destination),
-               [this, destination, source, done](const Imap::Reply &reply) {
-                   if (!reply.ok) {
-                       if (!reply.status.isEmpty())
-                           emit notice(tr("Couldn't move the message: %1").arg(reply.text));
-                       refresh();
-                       return;
-                   }
-                   // COPYUID <validity> <old uids> <new uids> (RFC 4315) says
-                   // where it went, so it can come back.
-                   // A server sends it with the tagged reply or, for MOVE
-                   // (RFC 6851), in an untagged OK before it.
-                   m_undo = {};
-                   QList<QByteArray> codes{reply.code};
-                   for (const QVariantList &tokens : reply.untagged)
-                       if (const QByteArray code = tokens.value(2).toByteArray();
-                           tokens.value(1).toByteArray().toUpper() == "OK" && code.startsWith('[') && code.endsWith(']'))
-                           codes << code.mid(1, code.size() - 2);
-                   for (const QByteArray &raw : codes) {
-                       const QVariantList code = Imap::parse(raw);
-                       if (code.value(0).toByteArray().toUpper() == "COPYUID" && code.size() >= 4)
-                           m_undo = {destination, code.value(3).toLongLong(), source};
-                   }
-                   emit canUndoChanged();
-                   emit notice(done);
-               });
+    emit messageGone(source, uid);
+    runIn(source, Imap::Command("UID MOVE " + QByteArray::number(uid)).string(destination),
+          [this, destination, source, done](const Imap::Reply &reply) {
+              if (!reply.ok) {
+                  if (!reply.status.isEmpty())
+                      emit notice(tr("Couldn't move the message: %1").arg(reply.text));
+                  refresh();
+                  return;
+              }
+              // COPYUID <validity> <old uids> <new uids> (RFC 4315) says
+              // where it went, so it can come back. A server sends it with
+              // the tagged reply or, for MOVE (RFC 6851), in an untagged OK
+              // before it.
+              m_undo = {};
+              QList<QByteArray> codes{reply.code};
+              for (const QVariantList &tokens : reply.untagged)
+                  if (const QByteArray code = tokens.value(2).toByteArray();
+                      tokens.value(1).toByteArray().toUpper() == "OK" && code.startsWith('[') && code.endsWith(']'))
+                      codes << code.mid(1, code.size() - 2);
+              for (const QByteArray &raw : codes) {
+                  const QVariantList code = Imap::parse(raw);
+                  if (code.value(0).toByteArray().toUpper() == "COPYUID" && code.size() >= 4)
+                      m_undo = {destination, code.value(3).toLongLong(), source};
+              }
+              emit canUndoChanged();
+              emit notice(done);
+          });
 }
 
 void Backend::undo() {
@@ -847,44 +980,50 @@ void Backend::undo() {
     selectFolder(true);
 }
 
-QString Backend::attachmentPath(const QString &name) const {
+QString Backend::attachmentPath(const QString &name, qint64 uid) const {
     QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     if (runtime.isEmpty())
         runtime = QDir::tempPath();
-    const QString folder = runtime + "/post/" + QString::number(m_openUid);
+    const QString folder = runtime + "/post/" + QString::number(uid);
     QDir().mkpath(folder);
     QFile::setPermissions(runtime + "/post", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     return folder + '/' + safeFileName(name);
 }
 
-void Backend::saveAttachment(int index) {
-    if (index < 0 || index >= m_open.attachments.size() || !m_picker)
+void Backend::saveAttachment(int index, qint64 uid, const QString &folder) {
+    const Mime::Message *message = cached(folder, uid);
+    if (!message || index < 0 || index >= message->attachments.size() || !m_picker)
         return;
     m_pendingSave = index;
-    m_picker->saveFile(safeFileName(m_open.attachments[index].name));
+    m_pendingSaveFolder = folder.isEmpty() ? m_folder : folder;
+    m_pendingSaveUid = uid ? uid : m_openUid;
+    m_picker->saveFile(safeFileName(message->attachments[index].name));
 }
 
-void Backend::openAttachment(int index) {
-    if (index < 0 || index >= m_open.attachments.size())
+void Backend::openAttachment(int index, qint64 uid, const QString &folder) {
+    const Mime::Message *message = cached(folder, uid);
+    if (!message || index < 0 || index >= message->attachments.size())
         return;
-    const QString path = attachmentPath(m_open.attachments[index].name);
+    const auto &attachment = message->attachments[index];
+    const QString path = attachmentPath(attachment.name, uid ? uid : m_openUid);
     QSaveFile file(path);
     file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly) || file.write(m_open.attachments[index].data) < 0 || !file.commit()) {
-        emit notice(tr("Couldn't open %1: %2").arg(m_open.attachments[index].name, file.errorString()));
+    if (!file.open(QIODevice::WriteOnly) || file.write(attachment.data) < 0 || !file.commit()) {
+        emit notice(tr("Couldn't open %1: %2").arg(attachment.name, file.errorString()));
         return;
     }
     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 
-void Backend::openInBrowser() {
-    if (!m_openUid || m_open.html.isEmpty())
+void Backend::openInBrowser(qint64 uid, const QString &folder) {
+    const Mime::Message *message = cached(folder, uid);
+    if (!message || message->html.isEmpty())
         return;
-    const QString path = attachmentPath("message.html");
+    const QString path = attachmentPath("message.html", uid ? uid : m_openUid);
     QSaveFile file(path);
     file.setDirectWriteFallback(false);
-    const QByteArray html = "<!doctype html><meta charset=\"utf-8\"><title>" + m_open.subject.toHtmlEscaped().toUtf8()
-                            + "</title>\n" + m_open.html.toUtf8();
+    const QByteArray html = "<!doctype html><meta charset=\"utf-8\"><title>" + message->subject.toHtmlEscaped().toUtf8()
+                            + "</title>\n" + message->html.toUtf8();
     if (!file.open(QIODevice::WriteOnly) || file.write(html) < 0 || !file.commit()) {
         emit notice(tr("Couldn't open the message in the browser: %1").arg(file.errorString()));
         return;
@@ -892,88 +1031,67 @@ void Backend::openInBrowser() {
     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 
-QVariantMap Backend::draft(const QString &kind) {
+Draft *Backend::draftWith(const QVariantMap &fields) {
+    QVariantMap all{{"to", QString()}, {"cc", QString()}, {"bcc", QString()}, {"subject", QString()},
+                    {"body", QString()}, {"inReplyTo", QString()}, {"references", QString()}};
+    for (auto it = fields.begin(); it != fields.end(); ++it)
+        all.insert(it.key(), it.value());
+    return new Draft(this, "new", all, {});
+}
+
+Draft *Backend::newDraft(const QString &kind, qint64 uid, const QString &folder) {
+    const Mime::Message *original = kind == "new" ? nullptr : cached(folder, uid);
+    if (!original)
+        return draftWith({});
+    const Mime::Message &m = *original;
+
     QVariantMap fields{{"to", QString()}, {"cc", QString()}, {"subject", QString()}, {"body", QString()},
                        {"inReplyTo", QString()}, {"references", QString()}};
-    m_draftAttachments.clear();
-    if (kind == "new" || !m_openUid || m_readerLoading) {
-        emit draftAttachmentsChanged();
-        return fields;
-    }
-
-    const Mime::Address from = m_open.from.value(0);
-    const QString when = QLocale().toString(m_open.date.toLocalTime(), QLocale::ShortFormat);
+    const Mime::Address from = m.from.value(0);
+    const QString when = QLocale().toString(m.date.toLocalTime(), QLocale::ShortFormat);
     if (kind == "forward") {
-        fields["subject"] = prefixed(m_open.subject, "Fwd:");
+        fields["subject"] = prefixed(m.subject, "Fwd:");
         QString body = "\n\n---------- " + tr("Forwarded message") + " ----------\n";
         body += tr("From: %1").arg(from.full()) + '\n';
         body += tr("Date: %1").arg(when) + '\n';
-        body += tr("Subject: %1").arg(m_open.subject) + '\n';
-        body += tr("To: %1").arg(addressList(m_open.to)) + "\n\n";
-        fields["body"] = body + m_open.text;
-        m_draftAttachments = m_open.attachments;
-        emit draftAttachmentsChanged();
-        return fields;
+        body += tr("Subject: %1").arg(m.subject) + '\n';
+        body += tr("To: %1").arg(addressList(m.to)) + "\n\n";
+        fields["body"] = body + m.text;
+        return new Draft(this, kind, fields, m.attachments);
     }
 
     // A reply to a message one sent oneself goes to its recipients again.
     const bool mine = from.email.compare(m_account, Qt::CaseInsensitive) == 0;
-    QList<Mime::Address> to = mine ? m_open.to : (m_open.replyTo.isEmpty() ? m_open.from : m_open.replyTo);
+    QList<Mime::Address> to = mine ? m.to : (m.replyTo.isEmpty() ? m.from : m.replyTo);
     QList<Mime::Address> cc;
     if (kind == "replyAll") {
-        for (const auto &address : m_open.to + m_open.cc) {
+        for (const auto &address : m.to + m.cc) {
+            const auto same = [&](const Mime::Address &a) { return a.email.compare(address.email, Qt::CaseInsensitive) == 0; };
             const bool self = address.email.compare(m_account, Qt::CaseInsensitive) == 0;
-            const bool already = std::any_of(to.begin(), to.end(), [&](const Mime::Address &a) {
-                return a.email.compare(address.email, Qt::CaseInsensitive) == 0;
-            });
-            const bool twice = std::any_of(cc.begin(), cc.end(), [&](const Mime::Address &a) {
-                return a.email.compare(address.email, Qt::CaseInsensitive) == 0;
-            });
-            if (!self && !already && !twice)
+            if (!self && std::none_of(to.begin(), to.end(), same) && std::none_of(cc.begin(), cc.end(), same))
                 cc << address;
         }
     }
     fields["to"] = addressList(to);
     fields["cc"] = addressList(cc);
-    fields["subject"] = prefixed(m_open.subject, "Re:");
-    fields["inReplyTo"] = QString::fromLatin1(m_open.messageId);
-    fields["references"] = QString::fromLatin1((m_open.references + ' ' + m_open.messageId).trimmed());
+    fields["subject"] = prefixed(m.subject, "Re:");
+    fields["inReplyTo"] = QString::fromLatin1(m.messageId);
+    fields["references"] = QString::fromLatin1((m.references + ' ' + m.messageId).trimmed());
     QStringList quoted;
-    for (const QString &line : m_open.text.trimmed().split('\n'))
+    for (const QString &line : m.text.trimmed().split('\n'))
         quoted << (line.startsWith('>') ? ">" + line : "> " + line);
     fields["body"] = "\n\n" + tr("On %1, %2 wrote:").arg(when, from.label()) + '\n' + quoted.join('\n');
-    emit draftAttachmentsChanged();
-    return fields;
+    return new Draft(this, kind, fields, {});
 }
 
-QVariantList Backend::draftAttachments() const {
-    QVariantList list;
-    for (const auto &a : m_draftAttachments)
-        list << QVariantMap{{"name", a.name}, {"size", a.data.size()}};
-    return list;
-}
-
-void Backend::attachFiles() {
+void Backend::pickFiles(Draft *draft) {
+    m_pickingFor = draft;
     if (m_picker)
         m_picker->openFiles();
 }
 
-void Backend::removeDraftAttachment(int index) {
-    if (index < 0 || index >= m_draftAttachments.size())
-        return;
-    m_draftAttachments.removeAt(index);
-    emit draftAttachmentsChanged();
-}
-
-void Backend::clearDraft() {
-    if (m_draftAttachments.isEmpty())
-        return;
-    m_draftAttachments.clear();
-    emit draftAttachmentsChanged();
-}
-
-bool Backend::send(const QVariantMap &fields) {
-    if (m_sending)
+bool Backend::sendDraft(Draft *draft, const QVariantMap &fields) {
+    if (draft->sending())
         return false;
     Mime::Outgoing message;
     message.from = {m_name, m_account};
@@ -997,34 +1115,93 @@ bool Backend::send(const QVariantMap &fields) {
     message.body = fields.value("body").toString();
     message.inReplyTo = fields.value("inReplyTo").toString().toLatin1();
     message.references = fields.value("references").toString().toLatin1();
-    message.attachments = m_draftAttachments;
+    message.attachments = draft->files();
 
     const QString domain = m_account.section('@', 1);
     const QByteArray id = '<' + QUuid::createUuid().toByteArray(QUuid::WithoutBraces) + '@' + domain.toUtf8() + '>';
     const QByteArray data = Mime::build(message, QDateTime::currentDateTime(), id);
 
-    m_sending = true;
-    emit sendingChanged();
+    draft->setSending(true);
     // Closing the window doesn't cut a send off halfway: the app stays
     // running, windowless, until the server has the message.
     auto keepRunning = std::make_shared<QEventLoopLocker>();
     auto *sender = new SmtpSender(this);
-    connect(sender, &SmtpSender::finished, this, [this, keepRunning](const QString &error) {
-        m_sending = false;
-        emit sendingChanged();
+    QPointer<Draft> guard(draft);
+    connect(sender, &SmtpSender::finished, this, [this, guard, keepRunning](const QString &error) {
+        if (guard)
+            guard->setSending(false);
         if (!error.isEmpty()) {
             emit notice(tr("Couldn't send: %1").arg(error));
             return;
         }
-        m_draftAttachments.clear();
-        emit draftAttachmentsChanged();
         emit notice(tr("Sent"));
-        emit sent();
+        if (guard)
+            emit guard->sent();
         if (currentRole() == "sent")
             m_refreshDebounce.start();
     });
     sender->send(m_servers.smtp, m_account, m_password, m_account, recipients, data);
     return true;
+}
+
+MessageView::MessageView(Backend *backend, const QString &folder, qint64 uid)
+    : QObject(backend), m_backend(backend), m_folder(folder), m_uid(uid) {
+    connect(backend, &Backend::messageUpdated, this, [this](const QString &folder, qint64 uid) {
+        if (folder.isEmpty() || (folder == m_folder && uid == m_uid))
+            emit changed();
+    });
+    connect(backend, &Backend::messageGone, this, [this](const QString &folder, qint64 uid) {
+        if (folder == m_folder && uid == m_uid)
+            emit gone();
+    });
+    connect(backend, &Backend::foldersChanged, this, &MessageView::changed);
+}
+
+MessageView::~MessageView() {
+    m_backend->release(m_folder, m_uid);
+}
+
+QVariantMap MessageView::data() const {
+    return m_backend->messageData(m_folder, m_uid);
+}
+
+Draft::Draft(Backend *backend, const QString &kind, const QVariantMap &fields, const QList<Mime::Attachment> &files)
+    : QObject(backend), m_backend(backend), m_kind(kind), m_fields(fields), m_files(files) {}
+
+QVariantList Draft::attachments() const {
+    QVariantList list;
+    for (const auto &a : m_files)
+        list << QVariantMap{{"name", a.name}, {"size", a.data.size()}};
+    return list;
+}
+
+void Draft::attachFiles() {
+    m_backend->pickFiles(this);
+}
+
+void Draft::removeAttachment(int index) {
+    if (index < 0 || index >= m_files.size())
+        return;
+    m_files.removeAt(index);
+    emit attachmentsChanged();
+}
+
+void Draft::addFiles(const QList<Mime::Attachment> &files) {
+    if (files.isEmpty())
+        return;
+    m_files += files;
+    emit attachmentsChanged();
+}
+
+void Draft::setSending(bool sending) {
+    if (sending == m_sending)
+        return;
+    m_sending = sending;
+    emit sendingChanged();
+}
+
+bool Draft::send(const QVariantMap &fields) {
+    return m_backend->sendDraft(this, fields);
 }
 
 void Backend::loadDemo() {
@@ -1063,12 +1240,13 @@ void Backend::loadDemo() {
         list << s;
     }
     m_messages.setItems(list);
-    m_open.subject = QStringLiteral("Draft of the talk, comments welcome");
-    m_open.from = {{"Theo Lindqvist", "theo@example.com"}};
-    m_open.to = {{"", "you@example.com"}};
-    m_open.cc = {{"Mira Castell", "mira@example.com"}};
-    m_open.date = now.addSecs(-5400);
-    m_open.text = QStringLiteral(
+    Mime::Message open;
+    open.subject = QStringLiteral("Draft of the talk, comments welcome");
+    open.from = {{"Theo Lindqvist", "theo@example.com"}};
+    open.to = {{"", "you@example.com"}};
+    open.cc = {{"Mira Castell", "mira@example.com"}};
+    open.date = now.addSecs(-5400);
+    open.text = QStringLiteral(
         "Hi,\n\nHere's the draft of the talk for next month. The slides are attached, and the "
         "outline lives at https://example.com/talk-outline if that's easier to read.\n\n"
         "Three things I'm unsure about:\n\n"
@@ -1077,12 +1255,12 @@ void Backend::loadDemo() {
         "  3. Twenty-five minutes, or can we stretch to thirty?\n\n"
         "Thanks for looking!\nTheo\n\n"
         "> On Monday, you wrote:\n> Send it over whenever it's ready, happy to read it.");
-    m_open.attachments = {{"talk-draft.pdf", "application/pdf", QByteArray(184320, 'x')},
+    open.attachments = {{"talk-draft.pdf", "application/pdf", QByteArray(184320, 'x')},
                           {"timing.ods", "application/vnd.oasis.opendocument.spreadsheet", QByteArray(9216, 'x')}};
-    m_cache.insert(899, m_open);
+    m_cache.insert(key(m_folder, 899), open);
     m_openUid = 899;
     m_messages.setFlags(899, false, true);
-    renderReader();
+    emit readerChanged();
     emit foldersChanged();
     emit currentFolderChanged();
     setState("ready");

@@ -14,6 +14,7 @@
 #include <QSignalSpy>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QFont>
 #include <QtTest>
 
 #include "backend.h"
@@ -572,16 +573,17 @@ private slots:
         backend.openMessage(7);
         QTRY_VERIFY(!backend.reader().value("loading").toBool() && backend.reader().value("subject") == "Cabin?");
 
-        QVariantMap reply = backend.draft("reply");
+        Draft *draft = backend.newDraft("reply");
+        QVariantMap reply = draft->fields();
         QCOMPARE(reply.value("to").toString(), QString("Mira <mira@example.com>"));
         QCOMPARE(reply.value("subject").toString(), QString("Re: Cabin?"));
         QVERIFY(reply.value("body").toString().contains("> Shall we go?"));
 
-        QVERIFY(!backend.send({{"to", "nobody"}}));
-        QSignalSpy sent(&backend, &Backend::sent);
+        QVERIFY(!draft->send({{"to", "nobody"}}));
+        QSignalSpy sent(draft, &Draft::sent);
         reply["body"] = "Yes!\n.leading dot\n" + reply.value("body").toString();
         reply["bcc"] = "secret@example.com";
-        QVERIFY(backend.send(reply));
+        QVERIFY(draft->send(reply));
         QTRY_COMPARE(sent.count(), 1);
         QTRY_VERIFY(smtp.done);
         QVERIFY(smtp.commands.contains("MAIL FROM:<ada@example.com>"));
@@ -592,12 +594,79 @@ private slots:
         QVERIFY(smtp.data.contains("In-Reply-To: <"));
         QVERIFY(smtp.data.contains("From: Ada <ada@example.com>"));
 
-        backend.attachFiles();
+        // Each draft keeps its own files.
+        Draft *first = backend.newDraft("new");
+        Draft *second = backend.newDraft("new");
+        second->attachFiles();
         QCOMPARE(picker.opens, 1);
         QTemporaryDir files;
         QVERIFY(write(files.filePath("notes.txt"), "hello"));
         emit picker.openSelected({QUrl::fromLocalFile(files.filePath("notes.txt"))});
-        QCOMPARE(backend.draftAttachments().value(0).toMap().value("name").toString(), QString("notes.txt"));
+        QCOMPARE(second->attachments().value(0).toMap().value("name").toString(), QString("notes.txt"));
+        QVERIFY(first->attachments().isEmpty());
+    }
+
+    void backendKeepsAPoppedOutMessageInItsFolder() {
+        FakeImap imap;
+        imap.inbox = {{5, FakeImap::message("Mira <mira@example.com>", "Cabin?", "Shall we go?")},
+                      {6, FakeImap::message("theo@example.com", "Talk", "Draft attached")}};
+        QTemporaryDir config;
+        MemoryKeyring keyring;
+        keyring.secrets.insert(imap.user, imap.password);
+        QVERIFY(write(config.filePath("account.ini"), "[General]\naccount=ada@example.com\n"));
+        Backend backend(&keyring, nullptr, nullptr, config.path());
+        backend.setServers({"127.0.0.1", imap.port(), {"127.0.0.1", 1, false}, false});
+        backend.start();
+        QTRY_COMPARE(backend.messages()->count(), 2);
+
+        MessageView *view = backend.view(5);
+        QCOMPARE(view->folder(), QString("INBOX"));
+        QTRY_VERIFY(view->data().value("body").toString().contains("Shall we go?"));
+        QTRY_VERIFY(imap.inbox[0].seen);
+
+        // The main window moves on; the window's star still lands on its message.
+        backend.openFolder("[Gmail]/Starred");
+        QSignalSpy changed(view, &MessageView::changed);
+        backend.toggleStar(5, view->folder());
+        QVERIFY(view->data().value("starred").toBool());
+        QVERIFY(changed.count() > 0);
+        QTRY_VERIFY(imap.inbox[0].flagged);
+        const qsizetype store = imap.commands.lastIndexOf(QRegularExpression(".* UID STORE 5 .*Flagged.*"));
+        QVERIFY(store > 0);
+        QVERIFY(imap.commands[store - 1].endsWith("SELECT \"INBOX\""));
+
+        // Archiving it from its window says it's gone, so the window closes.
+        QSignalSpy gone(view, &MessageView::gone);
+        backend.archive(5, view->folder());
+        QCOMPARE(gone.count(), 1);
+        QTRY_VERIFY(imap.commands.contains(QRegularExpression(".* UID MOVE 5 \"\\[Gmail\\]/All Mail\"")));
+
+        // A reply from the window quotes its own message.
+        backend.openFolder("INBOX");
+        MessageView *other = backend.view(6);
+        QTRY_VERIFY(!other->data().value("loading").toBool());
+        Draft *reply = backend.newDraft("reply", 6, "INBOX");
+        QCOMPARE(reply->fields().value("to").toString(), QString("theo@example.com"));
+        QVERIFY(reply->fields().value("body").toString().contains("> Draft attached"));
+    }
+
+    void backendRemembersTheLook() {
+        QTemporaryDir config;
+        MemoryKeyring keyring;
+        {
+            Backend backend(&keyring, nullptr, nullptr, config.path());
+            QCOMPARE(backend.look(), QString("standard"));
+            QVERIFY(backend.composeInWindow());
+            QSignalSpy changed(&backend, &Backend::settingsChanged);
+            backend.setLook("terminal");
+            backend.setLook("nonsense");
+            backend.setComposeInWindow(false);
+            QCOMPARE(changed.count(), 2);
+            QCOMPARE(backend.fontFamily(), backend.monoFont());
+        }
+        Backend again(&keyring, nullptr, nullptr, config.path());
+        QCOMPARE(again.look(), QString("terminal"));
+        QVERIFY(!again.composeInWindow());
     }
 
     void themeFollowsTheTextSize() {
@@ -842,10 +911,12 @@ private slots:
         QTest::keyClick(window, Qt::Key_K);
         QCOMPARE(backend.openUid(), 899);
 
-        // c writes a message; typing letters there never fires the shortcuts.
+        // Writing in the main window, when Settings says so.
+        backend.setComposeInWindow(false);
         QTest::keyClick(window, Qt::Key_C);
         auto *composer = item(window->contentItem(), "composer");
         QTRY_VERIFY(composer->isVisible());
+        // Typing letters there never fires the shortcuts.
         for (const char key : {'j', 'k', 'q'})
             QTest::keyClick(window, key);
         QCOMPARE(backend.openUid(), 899);
@@ -862,11 +933,45 @@ private slots:
         QTRY_VERIFY(!composer->isVisible());
         QTRY_VERIFY(!discard->property("visible").toBool());
 
-        // r replies to the open message.
+        // By default, r writes the reply in a window of its own.
+        backend.setComposeInWindow(true);
+        // Windows of the app, by the start of their title.
+        const auto windowTitled = [](const QString &start) -> QQuickWindow * {
+            for (QWindow *w : QGuiApplication::topLevelWindows())
+                if (w->isVisible() && w->title().startsWith(start))
+                    return qobject_cast<QQuickWindow *>(w);
+            return nullptr;
+        };
         QTest::keyClick(window, Qt::Key_R);
-        QTRY_VERIFY(composer->isVisible());
-        QCOMPARE(composer->property("toField").value<QObject *>()->property("text").toString(),
+        QTRY_VERIFY(windowTitled("Re: Draft of the talk"));
+        QQuickWindow *reply = windowTitled("Re: Draft of the talk");
+        QVERIFY(!composer->isVisible());
+        auto *replyPane = item(reply->contentItem(), "composer");
+        QCOMPARE(replyPane->property("toField").value<QObject *>()->property("text").toString(),
                  QString("Theo Lindqvist <theo@example.com>"));
+        // Untouched, it closes without asking.
+        reply->close();
+        QTRY_VERIFY(!windowTitled("Re: Draft of the talk"));
+
+        // Enter opens the message in a window of its own, Escape closes it.
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(windowTitled("Draft of the talk"));
+        QQuickWindow *popout = windowTitled("Draft of the talk");
+        QVERIFY(item(popout->contentItem(), "readerBody")->property("text").toString().contains("talk-outline"));
+        QVERIFY(QTest::qWaitForWindowExposed(popout));
+        popout->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(popout));
+        QTest::keyClick(popout, Qt::Key_Escape);
+        QTRY_VERIFY(!windowTitled("Draft of the talk"));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        // The terminal look: an editor's mode in the status line.
+        backend.setLook("terminal");
+        QTRY_VERIFY(item(window->contentItem(), "modeBadge")->isVisible());
+        QCOMPARE(window->property("font").value<QFont>().family(), backend.monoFont());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, Qt::Key_F1);

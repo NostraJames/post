@@ -6,6 +6,8 @@
         <file alias="ReaderPane.qml">ReaderPane.qml</file>
         <file alias="ComposePane.qml">ComposePane.qml</file>
         <file alias="SetupPane.qml">SetupPane.qml</file>
+        <file alias="MessageWindow.qml">MessageWindow.qml</file>
+        <file alias="ComposeWindow.qml">ComposeWindow.qml</file>
         <file alias="post.svg">../share/post.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>

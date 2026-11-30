@@ -1,6 +1,5 @@
 // post — Gmail, read and written from the keyboard, in the Omarchy theme.
 
-#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
@@ -30,8 +29,6 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(QIcon::fromTheme("post", QIcon(":/post.svg")));
 
     QQuickStyle::setStyle("Material");
-    // Omarchy's desktop is set in its monospace font, and so is Post.
-    QGuiApplication::setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.

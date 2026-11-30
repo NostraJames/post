@@ -4,7 +4,20 @@ Gmail, read and written from the keyboard, in your Omarchy theme.
 
 ![Post showing the inbox, a message, and its attachments](docs/screenshot.png)
 
-Post is one window with three panes: your Gmail folders and labels, the messages in the open one, and the message you're reading or writing. It follows the Omarchy theme, text size and language live, and keeps the connection open with IMAP IDLE, so new mail turns up as it arrives, with a desktop notification while Post is in the background.
+Post is a main window with three panes: your Gmail folders and labels, the messages in the open one, and the message you're reading or writing. It follows the Omarchy theme, text size and language live, and keeps the connection open with IMAP IDLE, so new mail turns up as it arrives, with a desktop notification while Post is in the background.
+
+Writing a message opens a window of its own, and so does a message you double-click (or open with `Enter`), so you can keep one open while you work through the rest.
+
+## Looks
+
+Settings (`Ctrl+,`) has two looks:
+
+- **Standard**: a sans-serif font, rounded corners and two lines per message.
+- **Terminal**: like Omarchy's terminal. Its monospace font, square corners, one line per message as mutt lists them (`N` new, `*` starred, `+` attachment), the headers as the message carries them, and an editor's status line.
+
+![Post in the Terminal look](docs/terminal.png)
+
+Settings also chooses whether messages are written in a window of their own (the default) or in the main window.
 
 ## Signing in
 
@@ -21,6 +34,7 @@ The password goes into your keyring (GNOME Keyring, through `secret-tool`), neve
 | Key | What it does |
 | --- | --- |
 | `j` `k` `↓` `↑` | Next or previous message |
+| `Enter` / `Ctrl+O` / double-click | Open the message in a window of its own |
 | `Space` / `Shift+Space` | Scroll the message |
 | `1` … `9` | Go to a folder |
 | `/` or `Ctrl+F` | Search, with Gmail's own syntax (`from:`, `has:attachment`, `older_than:1y`) |
@@ -36,8 +50,11 @@ The password goes into your keyring (GNOME Keyring, through `secret-tool`), neve
 | `o` | Open the original HTML in the browser |
 | `Ctrl+Z` | Undo the last archive or trash |
 | `Ctrl+R` | Reconnect |
+| `Ctrl+,` | Settings |
 | `?` or `F1` | Show the shortcuts |
 | `q` / `Ctrl+Q` | Quit |
+
+A message in a window of its own answers the same keys (`r`, `a`, `f`, `e`, `#`, `s`, `u`, `o`, `Space`), and `Esc` or `Ctrl+W` closes it. Archiving or trashing it closes it too.
 
 While writing:
 
@@ -45,7 +62,7 @@ While writing:
 | --- | --- |
 | `Ctrl+Enter` | Send |
 | `Ctrl+Shift+A` | Attach files |
-| `Esc` | Close (asks first if you've written anything) |
+| `Esc` / `Ctrl+W` | Close (asks first if you've written anything) |
 
 ## Reading mail
 
